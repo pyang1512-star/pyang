@@ -1,0 +1,679 @@
+<!DOCTYPE html>
+<html lang="zh-TW">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <title>3D 劇情選擇遊戲</title>
+    <!-- 引入 Three.js -->
+    <script src="https://cdnjs.cloudflare.com/ajax/libs/three.js/r128/three.min.js"></script>
+    <!-- 引入 Three.js 軌道控制器 (OrbitControls) - 用於環顧場景 -->
+    <script src="https://cdn.jsdelivr.net/npm/three@0.128.0/examples/js/controls/OrbitControls.js"></script>
+    
+    <style>
+        body {
+            margin: 0;
+            overflow: hidden;
+            font-family: 'Inter', sans-serif;
+            background-color: #1a1a2e;
+            color: #ffffff;
+        }
+        #game-container {
+            width: 100vw;
+            height: 100vh;
+            position: relative;
+        }
+        #ui-overlay {
+            position: absolute;
+            bottom: 20px;
+            left: 50%;
+            transform: translateX(-50%);
+            z-index: 10;
+            width: 90%;
+            max-width: 700px;
+            text-align: center;
+            padding: 20px;
+            background: rgba(22, 22, 38, 0.95); /* 深色對話框 */
+            border: 2px solid #ff9f1c; /* 亮眼邊框 */
+            border-radius: 12px;
+            box-shadow: 0 8px 25px rgba(0, 0, 0, 0.8);
+            backdrop-filter: blur(5px);
+            transition: opacity 0.5s ease;
+        }
+        #dialogue-box {
+            font-size: 1.1rem;
+            line-height: 1.6;
+            margin-bottom: 20px;
+            text-align: left;
+            min-height: 80px;
+        }
+        #inventory-status {
+            font-size: 0.9rem;
+            color: #00ff00;
+            margin-bottom: 10px;
+            min-height: 20px; /* 確保即使沒有物品也有空間 */
+        }
+        #choices-container {
+            display: flex;
+            flex-direction: column;
+            gap: 10px;
+        }
+        .choice-button {
+            padding: 12px 20px;
+            background-color: #ff9f1c;
+            color: #1a1a2e;
+            border: none;
+            border-radius: 6px;
+            cursor: pointer;
+            font-weight: bold;
+            font-size: 1rem;
+            transition: background-color 0.2s, transform 0.1s;
+        }
+        .choice-button:hover {
+            background-color: #ffc177;
+            transform: translateY(-2px);
+        }
+        .choice-button:active {
+            transform: translateY(0);
+        }
+        .controls-hint {
+            margin-top: 15px;
+            font-size: 0.8rem;
+            color: #a0a0c0;
+        }
+    </style>
+</head>
+<body>
+    <div id="game-container"></div>
+
+    <div id="ui-overlay">
+        <div id="inventory-status"></div>
+        <div id="dialogue-box"></div>
+        <div id="choices-container"></div>
+        <div class="controls-hint">
+            使用滑鼠拖曳旋轉視角，觀察周遭環境。
+        </div>
+    </div>
+
+    <script>
+        // 全域變數
+        let scene, camera, renderer, controls;
+        let currentStateId = 'start';
+        let currentSceneObjects = []; // 追蹤當前場景中的所有物件 (除了基礎地板和燈光)
+        let clock; // 用於時間管理和動畫
+        
+        // 擴展庫存，現在有三個物品
+        let inventory = { 
+            key_found: false,        // 1. 生鏽的鑰匙
+            fungus_sample: false,    // 2. 藍光真菌樣本
+            data_chip: false         // 3. 數據晶片 (新增)
+        }; 
+
+        // -----------------------------------------------------
+        // 劇情狀態機 (Story State Machine) - 包含更多分支和結局
+        // -----------------------------------------------------
+        const story = {
+            'start': {
+                text: "你發現自己站在一個充滿迷霧的森林入口。一條岔路在你的面前展開。",
+                scene: 'forest_entrance',
+                choices: [
+                    { text: "走左邊的小徑 (安靜，有旅人)", next: 'path_left' },
+                    { text: "走右邊的石路 (寬敞，有哨站)", next: 'path_right' }
+                ]
+            },
+            // 新增狀態：用於中途導航回起點，不重置庫存
+            'go_back_to_start': { 
+                text: "你回到了充滿迷霧的森林入口。你的旅程尚未結束。",
+                scene: 'forest_entrance',
+                choices: [
+                    { text: "走左邊的小徑 (安靜，有旅人)", next: 'path_left' },
+                    { text: "走右邊的石路 (寬敞，有哨站)", next: 'path_right' }
+                ]
+            },
+            'path_left': {
+                text: "小徑引導你來到一座古老的石碑前。石碑旁坐著一個疲憊的旅人，他低聲說：「尋找鑰匙，避開咆哮。」",
+                scene: 'stone_monolith_traveler',
+                choices: [
+                    { text: "詢問旅人關於鑰匙的事", next: 'ask_traveler' },
+                    { text: "檢查石碑上的怪異真菌", next: 'monolith_fungus' },
+                    { text: "繞過石碑，繼續前進", next: 'forest_deep' }
+                ]
+            },
+            'monolith_fungus': {
+                text: "你從小徑旁的古老石碑上刮下了一些閃爍著微弱藍光的**真菌樣本**。它們聞起來有股金屬味。",
+                scene: 'monolith_fungus_scene', 
+                choices: [
+                    { text: "帶著樣本，繼續前往深處", next: 'forest_deep' }
+                ]
+            },
+            'ask_traveler': {
+                text: "旅人抬起頭，眼神空洞：「它在生鏽的哨站裡。沒有它，喚醒者只會帶來毀滅。」他指向右邊的路。",
+                scene: 'stone_monolith_traveler', 
+                choices: [
+                    { text: "聽從警告，回頭前往石路", next: 'go_back_to_start' }, // 使用新的導航狀態
+                    { text: "無視警告，繼續前往森林深處", next: 'forest_deep' }
+                ]
+            },
+            'path_right': {
+                text: "石路帶你來到一個廢棄的哨站。遠處傳來機械的低吼聲。",
+                scene: 'abandoned_post',
+                choices: [
+                    { text: "進入哨站內部尋找", next: 'post_enter' },
+                    { text: "在周圍尋找掩護", next: 'post_hide' }
+                ]
+            },
+            'post_enter': {
+                text: "哨站內部的控制台閃爍著紅光。你找到了鑰匙。", 
+                scene: 'post_key',
+                choices: [
+                    { text: "拿走鑰匙並檢查控制台", next: 'post_search_data' }, 
+                    { text: "只拿鑰匙並離開", next: 'forest_deep' } 
+                ]
+            },
+            'post_search_data': { 
+                text: "你仔細檢查控制台，找到了一塊微小的**數據晶片**，裡面似乎記錄著機器人的操作手冊。",
+                scene: 'post_data_scene', 
+                choices: [
+                    { text: "拿走晶片並離開哨站", next: 'forest_deep' }
+                ]
+            },
+            'post_hide': {
+                text: "你藏在一個木箱後，但機械的低吼聲越來越近。你被發現了。",
+                scene: 'ending_bad',
+                choices: [
+                    { text: "重新開始", next: 'start' }
+                ]
+            },
+            'forest_deep': {
+                text: "森林深處是一片開闊的空地，中央躺著一個沉睡的巨型機器人。",
+                scene: 'robot_sleep',
+                choices: [
+                    // Choices will be dynamically added in makeChoice
+                ]
+            },
+            'robot_analyze': {
+                text: "你用真菌樣本在機器人身上塗抹，樣本發出嗡嗡聲，指示出胸前插槽旁邊的一個隱藏按鈕！",
+                scene: 'robot_sleep',
+                choices: [
+                    // Choices will be dynamically added here
+                ]
+            },
+            // -------------------------------------------
+            // 三種正面結局
+            // -------------------------------------------
+            'ending_true_secret': { // 真完美結局 (3件物品)
+                text: "你啟動隱藏按鈕，將晶片和鑰匙同時使用。晶片將機器人調整為和平模式，它發出溫和的聲音，並開始修復周遭的生態。你找到了拯救世界並與之共存的方法！這就是**真完美結局**！",
+                scene: 'ending_secret_scene',
+                choices: [
+                    { text: "重新開始遊戲", next: 'start' }
+                ]
+            },
+            'ending_secret': { // 完美結局 (2件物品)
+                text: "你按下隱藏按鈕，機器人胸前的面板彈開，露出一個完美的鎖孔。鑰匙插入，機器人緩慢地啟動，變成了一艘閃閃發光的飛船，載著你飛離了這片森林，前往全新的世界！你達成了**完美結局**！",
+                scene: 'ending_secret_scene',
+                choices: [
+                    { text: "重新開始遊戲", next: 'start' }
+                ]
+            },
+            'ending_good': { // 好結局 (1件物品)
+                text: "你將生鏽的鑰匙插入機器人胸前的插槽，機器人緩慢地啟動，發出友善的蜂鳴聲，並指向一條通往文明的隱藏道路。你成功了！",
+                scene: 'ending_win_scene',
+                choices: [
+                    { text: "重新開始遊戲", next: 'start' }
+                ]
+            },
+            // -------------------------------------------
+            // 兩種壞結局
+            // -------------------------------------------
+            'ending_bad_analyze': {
+                text: "你按下隱藏按鈕，但沒有鑰匙能插入！機器人短暫地發出刺耳的尖叫，然後進入了比之前更憤怒的狂暴狀態。你被碾碎了。 遊戲結束。",
+                scene: 'ending_scene',
+                choices: [
+                    { text: "重新開始", next: 'start' }
+                ]
+            },
+            'ending_bad': {
+                text: "機器人醒來，發出震耳欲聾的咆哮，然後一腳將你踩扁。 遊戲結束。",
+                scene: 'ending_scene',
+                choices: [
+                    { text: "重新開始", next: 'start' }
+                ]
+            },
+            'ending_win_scene': {
+                text: "恭喜你找到了一條光明的路。",
+                scene: 'ending_win_scene',
+                choices: [
+                    { text: "重新開始遊戲", next: 'start' }
+                ]
+            }
+        };
+
+        // -----------------------------------------------------
+        // 初始化函式
+        // -----------------------------------------------------
+        function init() {
+            const container = document.getElementById('game-container');
+            
+            // --- Three.js 初始化 ---
+            scene = new THREE.Scene();
+            
+            // 相機
+            camera = new THREE.PerspectiveCamera(75, container.clientWidth / container.clientHeight, 0.1, 1000);
+            camera.position.set(0, 5, 10); 
+            
+            // 渲染器
+            renderer = new THREE.WebGLRenderer({ antialias: true });
+            renderer.setSize(container.clientWidth, container.clientHeight);
+            container.appendChild(renderer.domElement);
+            
+            // 燈光 (基礎設置)
+            const ambientLight = new THREE.AmbientLight(0xffffff, 0.5);
+            scene.add(ambientLight);
+            
+            const directionalLight = new THREE.DirectionalLight(0xffffff, 0.8);
+            directionalLight.position.set(10, 20, 10);
+            scene.add(directionalLight);
+            
+            // 攝像機控制器
+            controls = new THREE.OrbitControls(camera, renderer.domElement);
+            controls.enableDamping = true;
+            controls.dampingFactor = 0.05;
+            controls.maxPolarAngle = Math.PI / 2 * 0.95; 
+            controls.minDistance = 5;
+            controls.maxDistance = 30;
+            controls.target.set(0, 2, 0); 
+            controls.update();
+
+            // 創建地面 (恆定物件)
+            createGround();
+
+            // 設置事件監聽器
+            window.addEventListener('resize', onWindowResize, false);
+            
+            // 初始化時鐘
+            clock = new THREE.Clock();
+            
+            // 啟動遊戲
+            makeChoice('start');
+            
+            // 啟動渲染循環
+            animate();
+        }
+
+        // -----------------------------------------------------
+        // 創建地面
+        // -----------------------------------------------------
+        function createGround() {
+            const groundGeometry = new THREE.PlaneGeometry(100, 100);
+            const groundMaterial = new THREE.MeshPhongMaterial({ color: 0x4f772d, side: THREE.DoubleSide });
+            const groundMesh = new THREE.Mesh(groundGeometry, groundMaterial);
+            groundMesh.rotation.x = -Math.PI / 2;
+            scene.add(groundMesh);
+        }
+
+        // -----------------------------------------------------
+        // 創建樹木 (簡單的錐體和圓柱體)
+        // -----------------------------------------------------
+        function createTree(x, y, z, scale) {
+            const trunkGeometry = new THREE.CylinderGeometry(0.5 * scale, 0.5 * scale, 5 * scale, 8);
+            const trunkMaterial = new THREE.MeshPhongMaterial({ color: 0x8b4513 });
+            const trunk = new THREE.Mesh(trunkGeometry, trunkMaterial);
+            trunk.position.set(x, y + (2.5 * scale), z);
+            currentSceneObjects.push(trunk);
+            
+            const leavesGeometry = new THREE.ConeGeometry(3 * scale, 6 * scale, 12);
+            const leavesMaterial = new THREE.MeshPhongMaterial({ color: 0x008000 });
+            const leaves = new THREE.Mesh(leavesGeometry, leavesMaterial);
+            leaves.position.set(x, y + (7 * scale), z);
+            currentSceneObjects.push(leaves);
+        }
+
+        // -----------------------------------------------------
+        // 創建石碑 (帶有發光效果)
+        // -----------------------------------------------------
+        function createMonolith(baseColor, lightColor) {
+            const monolithGeometry = new THREE.BoxGeometry(3, 10, 3);
+            const monolithMaterial = new THREE.MeshPhongMaterial({ color: baseColor });
+            const monolithMesh = new THREE.Mesh(monolithGeometry, monolithMaterial);
+            monolithMesh.position.set(0, 5, 0);
+            monolithMesh.name = 'MonolithMesh'; // 標記為動畫用途
+            currentSceneObjects.push(monolithMesh);
+
+            if (lightColor !== 0x000000) {
+                const pointLight = new THREE.PointLight(lightColor, 10, 10);
+                pointLight.position.set(0, 5, 0);
+                pointLight.name = 'MonolithLight'; // 標記光源為動畫用途
+                currentSceneObjects.push(pointLight);
+            }
+        }
+        
+        // -----------------------------------------------------
+        // 創建旅人 (簡單的圓柱體作為角色標記)
+        // -----------------------------------------------------
+        function createTraveler() {
+            const travelerGeometry = new THREE.CylinderGeometry(1, 1, 3, 16);
+            const travelerMaterial = new THREE.MeshPhongMaterial({ color: 0xaaaaaa }); // 灰色長袍
+            const travelerMesh = new THREE.Mesh(travelerGeometry, travelerMaterial);
+            travelerMesh.position.set(4, 1.5, -4); // 靠近石碑
+            currentSceneObjects.push(travelerMesh);
+        }
+        
+        // -----------------------------------------------------
+        // 創建飛船/和平機器人 (完美結局)
+        // -----------------------------------------------------
+        function createSpaceship() {
+            const shipHull = new THREE.ConeGeometry(5, 10, 8);
+            const shipMaterial = new THREE.MeshPhongMaterial({ color: 0xcccccc, shininess: 100 });
+            const ship = new THREE.Mesh(shipHull, shipMaterial);
+            ship.rotation.x = Math.PI / 2;
+            ship.position.set(0, 5, 0);
+            currentSceneObjects.push(ship);
+
+            const exhaustLight = new THREE.PointLight(0x00ff00, 20, 50);
+            exhaustLight.position.set(0, -5, 0);
+            currentSceneObjects.push(exhaustLight);
+        }
+
+
+        // -----------------------------------------------------
+        // 根據故事狀態改變 3D 場景
+        // -----------------------------------------------------
+        function loadScene(sceneName) {
+            // 1. 清除舊場景物件
+            currentSceneObjects.forEach(obj => scene.remove(obj));
+            currentSceneObjects = [];
+            
+            // 設置基礎環境 (例如天空顏色和燈光強度)
+            scene.background = new THREE.Color(0x2b2d42); 
+            scene.children[1].intensity = 0.5; // Ambient Light
+            scene.children[2].intensity = 0.8; // Directional Light
+
+            // 2. 創建新場景物件
+            switch (sceneName) {
+                case 'forest_entrance': {
+                    scene.background = new THREE.Color(0x383f51);
+                    createTree(5, 0, 5, 0.8);
+                    createTree(-5, 0, 5, 1.2);
+                    break;
+                }
+                case 'stone_monolith_traveler': 
+                case 'monolith_fungus_scene': {
+                    scene.background = new THREE.Color(0x1e3a24); 
+                    // 在有真菌的場景中，石碑發藍光
+                    const lightColor = (sceneName === 'monolith_fungus_scene') ? 0x0000ff : 0x00ff00;
+                    const baseColor = (sceneName === 'monolith_fungus_scene') ? 0x99ccff : 0xffffff;
+                    createMonolith(baseColor, lightColor); 
+                    if (sceneName === 'stone_monolith_traveler') {
+                       createTraveler(); // 只有在問話場景中才顯示旅人
+                    }
+                    scene.children[1].intensity = 0.2; 
+                    scene.children[2].intensity = 0.2; 
+                    break;
+                }
+                case 'abandoned_post': {
+                    scene.background = new THREE.Color(0x595d6b);
+                    const postGeometry = new THREE.BoxGeometry(10, 8, 8);
+                    const postMaterial = new THREE.MeshPhongMaterial({ color: 0x8d99ae });
+                    const postMesh = new THREE.Mesh(postGeometry, postMaterial);
+                    postMesh.position.set(0, 4, 0);
+                    currentSceneObjects.push(postMesh);
+                    break;
+                }
+                case 'post_key':
+                case 'post_data_scene': {
+                    scene.background = new THREE.Color(0x595d6b);
+                    // 哨站
+                    const postGeometry = new THREE.BoxGeometry(10, 8, 8);
+                    const postMaterial = new THREE.MeshPhongMaterial({ color: 0x8d99ae });
+                    const postMesh = new THREE.Mesh(postGeometry, postMaterial);
+                    postMesh.position.set(0, 4, 0);
+                    currentSceneObjects.push(postMesh);
+                    
+                    // 鑰匙提示 (黃色小方塊)
+                    const keyMesh = new THREE.Mesh(new THREE.BoxGeometry(0.5, 0.2, 0.5), new THREE.MeshBasicMaterial({ color: 0xffe066 }));
+                    keyMesh.position.set(-4, 4.2, 0);
+                    keyMesh.name = 'KeyMesh'; // 標記為動畫用途
+                    currentSceneObjects.push(keyMesh);
+                    
+                    // 晶片提示 (藍色小方塊，代表控制台數據)
+                    const chipMesh = new THREE.Mesh(new THREE.BoxGeometry(0.3, 0.3, 0.3), new THREE.MeshBasicMaterial({ color: 0x3366ff }));
+                    chipMesh.position.set(-4, 4.2, 2);
+                    chipMesh.name = 'ChipMesh'; // 標記為動畫用途
+                    currentSceneObjects.push(chipMesh);
+                    break;
+                }
+                case 'robot_sleep': {
+                    scene.background = new THREE.Color(0x2d2d3e);
+                    // 巨型機器人 (簡化為圓柱體)
+                    const robotGeometry = new THREE.CylinderGeometry(4, 4, 15, 32);
+                    const robotMaterial = new THREE.MeshPhongMaterial({ color: 0x4a4e69 });
+                    const robotMesh = new THREE.Mesh(robotGeometry, robotMaterial);
+                    robotMesh.position.set(0, 7.5, 0);
+                    robotMesh.name = 'RobotMesh'; // 標記為動畫用途
+                    currentSceneObjects.push(robotMesh);
+                    break;
+                }
+                case 'ending_secret_scene': {
+                    scene.background = new THREE.Color(0x000033); // 深夜太空/和平修復場景
+                    createSpaceship(); 
+                    scene.children[1].intensity = 0.3; 
+                    scene.children[2].intensity = 0.0;
+                    break;
+                }
+                case 'ending_win_scene': {
+                    scene.background = new THREE.Color(0x66ccff); 
+                    scene.children[1].intensity = 1.0; 
+                    scene.children[2].intensity = 1.5;
+                    const beacon = new THREE.Mesh(new THREE.SphereGeometry(2, 32, 32), new THREE.MeshBasicMaterial({ color: 0xffffff, transparent: true, opacity: 0.8 }));
+                    beacon.position.set(0, 10, 0);
+                    currentSceneObjects.push(beacon);
+                    break;
+                }
+                case 'ending_scene': {
+                    scene.background = new THREE.Color(0x000000);
+                    scene.children[1].intensity = 0; 
+                    scene.children[2].intensity = 0;
+                    break;
+                }
+            }
+
+            // 3. 將新物件添加到場景
+            currentSceneObjects.forEach(obj => scene.add(obj));
+        }
+
+        // -----------------------------------------------------
+        // 處理玩家選擇和推進故事
+        // -----------------------------------------------------
+        function makeChoice(nextStateId) {
+            currentStateId = nextStateId;
+            const state = story[currentStateId];
+
+            // 只有在明確是 'start' (遊戲啟動或重玩) 時才重置庫存。
+            // 'go_back_to_start' 狀態不會觸發此重置。
+            if (currentStateId === 'start') {
+                inventory.key_found = false; 
+                inventory.fungus_sample = false;
+                inventory.data_chip = false; 
+            }
+
+            if (!state) {
+                document.getElementById('dialogue-box').innerText = "ERROR: 故事狀態不存在！";
+                document.getElementById('choices-container').innerHTML = '';
+                return;
+            }
+
+            // --- 劇情邏輯處理 ---
+
+            if (currentStateId === 'post_enter') {
+                if (!inventory.key_found) {
+                    inventory.key_found = true;
+                    state.text = "哨站內部的控制台閃爍著紅光。你找到了一把**生鏽的鑰匙**並將它放入背包。這把鑰匙似乎是為巨型機器人設計的。";
+                } else {
+                    state.text = "哨站內部的控制台閃爍著紅光。你已經拿走了鑰匙。";
+                    // 如果鑰匙已找到，則移除 '只拿鑰匙並離開' 的選項，只保留 '檢查控制台'
+                    story[currentStateId].choices = [
+                        { text: "檢查控制台，尋找更多線索", next: 'post_search_data' },
+                        { text: "離開哨站", next: 'forest_deep' }
+                    ];
+                }
+            }
+            
+            if (currentStateId === 'post_search_data') {
+                if (!inventory.data_chip) {
+                    inventory.data_chip = true;
+                    state.text = "你仔細檢查控制台，找到了一塊微小的**數據晶片**，裡面似乎記錄著機器人的操作手冊。";
+                } else {
+                    state.text = "控制台是空的。你已經拿走了數據晶片。";
+                }
+                // 無論是否找到，最後都是離開
+                story[currentStateId].choices = [{ text: "拿走晶片並離開哨站", next: 'forest_deep' }];
+            }
+            
+            if (currentStateId === 'monolith_fungus') {
+                inventory.fungus_sample = true;
+            }
+
+
+            // 處理機器人場景 (forest_deep) 的動態選項
+            if (currentStateId === 'forest_deep') {
+                story[currentStateId].choices = []; 
+                
+                if (inventory.fungus_sample) {
+                    story[currentStateId].choices.push({ text: "使用真菌樣本分析機器人 (尋找隱藏插槽)", next: 'robot_analyze' });
+                }
+
+                if (inventory.key_found && !inventory.fungus_sample) {
+                    // 只有鑰匙，只能走普通好結局
+                    story[currentStateId].choices.push({ text: "使用鑰匙啟動機器人 (安全)", next: 'ending_good' });
+                }
+
+                // 無論如何，都可以選擇暴力喚醒
+                story[currentStateId].choices.push({ text: "喚醒機器人 (暴力嘗試)", next: 'ending_bad' });
+                story[currentStateId].choices.push({ text: "回到最初的岔路口", next: 'go_back_to_start' }); // 更新為新的導航狀態
+            }
+
+            // 處理分析機器人場景 (robot_analyze) 的動態選項
+            if (currentStateId === 'robot_analyze') {
+                story[currentStateId].choices = []; 
+                
+                if (inventory.key_found && inventory.data_chip) {
+                    story[currentStateId].choices.push({ text: "按下隱藏按鈕，並插入鑰匙+晶片 (真完美結局)", next: 'ending_true_secret' });
+                } else if (inventory.key_found) {
+                    story[currentStateId].choices.push({ text: "按下隱藏按鈕，並插入鑰匙 (完美結局)", next: 'ending_secret' });
+                } else {
+                    story[currentStateId].choices.push({ text: "按下隱藏按鈕，但沒有鑰匙能插入...", next: 'ending_bad_analyze' });
+                }
+                story[currentStateId].choices.push({ text: "放棄分析，直接喚醒 (危險)", next: 'ending_bad' });
+            }
+            
+            // 1. 載入場景
+            loadScene(state.scene);
+            
+            // 2. 更新 UI
+            updateUI(state);
+        }
+
+        // -----------------------------------------------------
+        // 更新 HTML 介面
+        // -----------------------------------------------------
+        function updateUI(state) {
+            const dialogueBox = document.getElementById('dialogue-box');
+            const choicesContainer = document.getElementById('choices-container');
+            const inventoryStatus = document.getElementById('inventory-status');
+
+            // 格式化庫存狀態，現在顯示三種物品
+            let inventoryItems = [];
+            if (inventory.key_found) {
+                inventoryItems.push('生鏽的鑰匙');
+            }
+            if (inventory.fungus_sample) {
+                inventoryItems.push('藍光真菌樣本');
+            }
+            if (inventory.data_chip) {
+                inventoryItems.push('數據晶片');
+            }
+            
+            inventoryStatus.innerText = inventoryItems.length > 0 ? `【庫存：${inventoryItems.join('、')}】` : "【庫存：無】";
+
+            // 更新文本
+            dialogueBox.innerText = state.text;
+
+            // 清除並創建選項按鈕
+            choicesContainer.innerHTML = '';
+            
+            const currentChoices = story[currentStateId].choices; 
+            
+            if (currentChoices && currentChoices.length > 0) {
+                currentChoices.forEach(choice => {
+                    const button = document.createElement('button');
+                    button.className = 'choice-button';
+                    button.innerText = choice.text;
+                    button.onclick = () => makeChoice(choice.next);
+                    choicesContainer.appendChild(button);
+                });
+            }
+        }
+
+        // -----------------------------------------------------
+        // 視窗大小改變
+        // -----------------------------------------------------
+        function onWindowResize() {
+            const container = document.getElementById('game-container');
+            camera.aspect = container.clientWidth / container.clientHeight;
+            camera.updateProjectionMatrix();
+            renderer.setSize(container.clientWidth, container.clientHeight);
+        }
+
+        // -----------------------------------------------------
+        // 遊戲主循環 (包含動畫邏輯)
+        // -----------------------------------------------------
+        function animate() {
+            requestAnimationFrame(animate);
+
+            const elapsedTime = clock.getElapsedTime(); // 獲取運行時間
+            
+            // --- 執行場景相關的動畫 ---
+            
+            if (currentStateId === 'monolith_fungus_scene' || currentStateId === 'stone_monolith_traveler') {
+                // 讓石碑光線脈衝
+                const light = scene.getObjectByName('MonolithLight');
+                if (light) {
+                    // 光線強度從 0.2 到 1.0 之間脈衝
+                    light.intensity = 0.6 + Math.sin(elapsedTime * 2) * 0.4;
+                }
+            } else if (currentStateId === 'post_key' || currentStateId === 'post_data_scene') {
+                // 讓鑰匙和晶片上下浮動及旋轉
+                const key = scene.getObjectByName('KeyMesh');
+                const chip = scene.getObjectByName('ChipMesh');
+
+                if (key) {
+                    key.position.y = 4.2 + Math.sin(elapsedTime * 3) * 0.2; // 浮動 0.2 單位
+                    key.rotation.y += 0.01; // 旋轉
+                }
+                if (chip) {
+                    chip.position.y = 4.2 + Math.cos(elapsedTime * 3.5) * 0.2;
+                    chip.rotation.y -= 0.015;
+                }
+            } else if (currentStateId === 'robot_sleep' || currentStateId === 'robot_analyze') {
+                // 讓機器人輕微旋轉和呼吸 (模擬沉睡中的狀態)
+                const robot = scene.getObjectByName('RobotMesh');
+                if (robot) {
+                    // 輕微旋轉 (來回搖擺)
+                    robot.rotation.y = Math.sin(elapsedTime * 0.1) * 0.1;
+                    // 輕微縮放 (模擬呼吸)
+                    const scale = 1 + Math.sin(elapsedTime * 0.5) * 0.01;
+                    robot.scale.set(scale, 1, scale);
+                }
+            }
+
+            // 更新相機控制器 (確保平滑移動)
+            controls.update();
+
+            // 渲染 Three.js 場景
+            renderer.render(scene, camera);
+        }
+
+        // 確保在視窗加載完成後啟動
+        window.onload = init;
+    </script>
+</body>
+</html>
